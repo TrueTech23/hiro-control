@@ -5,6 +5,7 @@
   - Hold an arrow to walk, release to stop (sends F/B/L/R on press, S on release).
   - Sends PING every 0.5 s so the firmware's 2 s command timeout never trips while connected.
   - Shows live pitch/roll/tilt (TILT ON stream), distance (DIST poll), and FALL / STOP alerts.
+  - Routine buttons (Wave, Dance, ...) toggle a looping routine on/off. Needs the matching firmware.
   Must be served over HTTPS (e.g. GitHub Pages) because Chrome only allows Bluetooth there.
 -->
 <html lang="en">
@@ -62,6 +63,11 @@
   .speed { display: flex; align-items: center; gap: 10px; }
   .speed input { flex: 1; accent-color: var(--accent); }
   .speed span { min-width: 2ch; text-align: right; font-variant-numeric: tabular-nums; }
+  .routines { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .routines button.on { background: var(--ok); border-color: var(--ok); color: #0b1a10; font-weight: 600; }
+  .routines button.pending { border-color: var(--ok); }
+  .sectionTitle { color: var(--dim); font-size: 12px; text-transform: uppercase; letter-spacing: .05em;
+    margin: 0 0 -4px 2px; }
   label.tog { display: flex; align-items: center; gap: 6px; color: var(--dim); font-size: 13px; }
 
   /* log + raw */
@@ -128,6 +134,17 @@
     <button data-cmd="LEVEL">Level</button>
   </section>
 
+  <div class="sectionTitle">Routines (tap to start, tap again to stop)</div>
+  <section class="routines" id="routines">
+    <button data-routine="WAVE">Wave</button>
+    <button data-routine="DANCE">Dance</button>
+    <button data-routine="WORM">Worm</button>
+    <button data-routine="STRETCH">Stretch</button>
+    <button data-routine="CABBAGE">Cabbage</button>
+    <button data-routine="CABBAGE2">Cabbage 2</button>
+    <button data-routine="PUSHUP">Push-ups</button>
+  </section>
+
   <section class="panel speed">
     <span style="color:var(--dim)">Speed</span>
     <input type="range" id="speed" min="1" max="15" value="3">
@@ -167,6 +184,9 @@ let rxBuf = "";
 let sendChain = Promise.resolve();   // GATT allows one operation at a time, so writes queue
 let keepaliveTimer = null, distTimer = null, wakeLock = null;
 let activeHold = null;               // the pad button currently held, if any
+let activeRoutine = null;            // routine the robot confirmed it is running ("OK WAVE")
+const ROUTINES = ["WAVE", "DANCE", "WORM", "STRETCH", "CABBAGE", "CABBAGE2", "PUSHUP"];
+const ENDS_ROUTINE = ["STOP", "HOME", "CENTER", "RELAX", "F", "B", "L", "R", "SERVO"];  // replies that mean it ended
 const enc = new TextEncoder(), dec = new TextDecoder();
 const $ = id => document.getElementById(id);
 
@@ -250,6 +270,7 @@ function onDisconnected() {
   clearInterval(keepaliveTimer); keepaliveTimer = null;
   stopDistPoll();
   releaseHold(false);
+  setRoutine(null);
   rx = tx = null;
   rxBuf = "";
   sendChain = Promise.resolve();
@@ -281,6 +302,7 @@ function handleLine(line) {
     $("dist").textContent = v === "none" ? "--" : Math.round(parseFloat(v)) + " cm";
     return;
   }
+  trackRoutine(line);
   if (line.startsWith("FALL")) {
     showAlert("FALL DETECTED. Servos relaxed. Set it upright, then press Home.");
     releaseHold(false);
@@ -293,6 +315,22 @@ function handleLine(line) {
   else if (line.startsWith("ERR")) showAlert(line.slice(4), "warn", 3000);
   else if (line.startsWith("OK SPEED")) { const n = line.split(" ")[2]; $("speed").value = n; $("speedVal").textContent = n; }
   log("<< " + line, line.startsWith("ERR") ? "err" : "in");
+}
+
+// The button lights up only once the robot confirms; anything that ends a routine clears it.
+function trackRoutine(line) {
+  const w = line.split(" ")[1];
+  if (line.startsWith("OK ") && ROUTINES.includes(w)) setRoutine(w);
+  else if (line.startsWith("OK ") && ENDS_ROUTINE.includes(w)) setRoutine(null);
+  else if (line.startsWith("STOP") || line.startsWith("FALL") || line.startsWith("BTN")) setRoutine(null);
+  else if (line.startsWith("ERR")) setRoutine(activeRoutine);   // just clears a pending highlight
+}
+function setRoutine(name) {
+  activeRoutine = name;
+  document.querySelectorAll("[data-routine]").forEach(b => {
+    b.classList.toggle("on", b.dataset.routine === name);
+    b.classList.remove("pending");
+  });
 }
 
 function showTilt(p, r, t) {
@@ -360,6 +398,14 @@ document.querySelectorAll("[data-cmd]").forEach(btn =>
   btn.addEventListener("click", () => {
     if (btn.dataset.cmd === "S") releaseHold(false);
     send(btn.dataset.cmd);
+  }));
+
+document.querySelectorAll("[data-routine]").forEach(btn =>
+  btn.addEventListener("click", () => {
+    if (!rx) return;
+    if (activeRoutine === btn.dataset.routine) { send("S"); return; }   // toggle off
+    btn.classList.add("pending");
+    send(btn.dataset.routine);
   }));
 
 $("speed").addEventListener("input", e => ($("speedVal").textContent = e.target.value));
