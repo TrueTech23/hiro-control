@@ -1,2 +1,2 @@
 # Public-Apps
-Public Repo for phone apps
+Public Repo for HIRO app controls
