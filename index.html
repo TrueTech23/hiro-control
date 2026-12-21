@@ -6,6 +6,7 @@
   - Sends PING every 0.5 s so the firmware's 2 s command timeout never trips while connected.
   - Shows live pitch/roll/tilt (TILT ON stream), distance (DIST poll), and FALL / STOP alerts.
   - Routine buttons (Wave, Dance, ...) toggle a looping routine on/off. Needs the matching firmware.
+  - v1.4 (needs firmware 1.4): Balance toggle (BALANCE ON/OFF, stance leveling).
   - v1.1 (needs firmware 1.1): Avoid toggle (obstacle avoidance mode), Scan button with a
     radar view of the results, and an LED colour row. Stays in the firmware's TEXT reply format.
   - Camera panel: live MJPEG from the Pi Zero (stream.py v2, port 8000). Read with fetch() using
@@ -202,6 +203,7 @@
   <section class="behav">
     <button id="avoidBtn">Avoid obstacles</button>
     <button id="scanBtn">Scan</button>
+    <button id="balanceBtn" style="grid-column: 1 / -1">Balance</button>
   </section>
   <section class="panel" id="radarPanel">
     <svg id="radar" viewBox="-60 -60 120 120" width="240" height="240" aria-label="sonar scan">
@@ -271,6 +273,7 @@ const ENDS_ROUTINE = ["STOP", "HOME", "CENTER", "RELAX", "F", "B", "L", "R", "SE
                       "WALK", "TURN", "PLAY", "SCAN", "AVOID"];  // replies that mean it ended
 const RADAR_MAX_CM = 150;            // outer ring of the scan view
 let avoidOn = false;
+let balanceOn = false;   // v1.4 firmware: stance balance
 const enc = new TextEncoder(), dec = new TextDecoder();
 const $ = id => document.getElementById(id);
 
@@ -337,6 +340,7 @@ async function connect() {
     send("TILT ON");
     send("SPEED " + $("speed").value);
     send("GET");
+    send("BAL");            // v1.4: learn whether balance is on (reply ends ON=0 / ON=1)
   } catch (e) {
     rx = tx = null;
     setConnected(false, e.name === "NotFoundError" ? "No robot chosen" : "Connect failed: " + e.message);
@@ -431,6 +435,17 @@ function trackBehaviours(line) {
   if (line.startsWith("DONE SCAN") || (line.startsWith("ERR") && $("scanBtn").classList.contains("pending")))
     $("scanBtn").classList.remove("pending");
   if (line.startsWith("ERR")) $("avoidBtn").classList.remove("pending");
+  // Balance (v1.4): "OK BALANCE ON ...", "OK BALANCE OFF", or a BAL readout ending ON=0/1.
+  if (line.startsWith("OK BALANCE ON")) setBalance(true);
+  else if (line.startsWith("OK BALANCE OFF")) setBalance(false);
+  else if (line.startsWith("BAL ")) setBalance(/ON=1/.test(line));
+  if (line.startsWith("ERR")) $("balanceBtn").classList.remove("pending");
+}
+function setBalance(on) {
+  balanceOn = on;
+  $("balanceBtn").classList.toggle("on", on);
+  $("balanceBtn").classList.remove("pending");
+  $("balanceBtn").textContent = on ? "Balancing (tap to stop)" : "Balance";
 }
 function setAvoid(on) {
   avoidOn = on;
@@ -548,6 +563,11 @@ $("avoidBtn").addEventListener("click", () => {
   if (!rx) return;
   $("avoidBtn").classList.add("pending");
   send(avoidOn ? "AVOID OFF" : "AVOID ON");
+});
+$("balanceBtn").addEventListener("click", () => {
+  if (!rx) return;
+  $("balanceBtn").classList.add("pending");
+  send(balanceOn ? "BALANCE OFF" : "BALANCE ON");
 });
 $("scanBtn").addEventListener("click", () => {
   if (!rx) return;
