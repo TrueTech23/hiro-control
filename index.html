@@ -475,8 +475,9 @@ function showTilt(p, r, t) {
   const cls = t >= TILT_BAD ? "bad" : t >= TILT_WARN ? "warn" : "";
   $("tilt").className = "v " + cls;
   // Bubble: 46 px radius = 45 deg. Roll moves it sideways, pitch up/down.
+  // Dec 21: nose up (+pitch, leaning back) moves the dot down, nose down moves it up.
   const k = 46 / TILT_BAD;
-  let x = r * k, y = -p * k;
+  let x = r * k, y = p * k;
   const m = Math.hypot(x, y);
   if (m > 42) { x *= 42 / m; y *= 42 / m; }
   const b = $("bubble");
