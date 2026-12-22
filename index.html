@@ -6,6 +6,7 @@
   - Sends PING every 0.5 s so the firmware's 2 s command timeout never trips while connected.
   - Shows live pitch/roll/tilt (TILT ON stream), distance (DIST poll), and FALL / STOP alerts.
   - Routine buttons (Wave, Dance, ...) toggle a looping routine on/off. Needs the matching firmware.
+  - v1.5: shows a warning when the robot stops a walk because it was tipping (CATCH).
   - v1.4 (needs firmware 1.4): Balance toggle (BALANCE ON/OFF, stance leveling).
   - v1.1 (needs firmware 1.1): Avoid toggle (obstacle avoidance mode), Scan button with a
     radar view of the results, and an LED colour row. Stays in the firmware's TEXT reply format.
@@ -402,6 +403,7 @@ function handleLine(line) {
     log("<< " + line, "err");
     return;
   }
+  if (line.startsWith("CATCH")) showAlert("Tipping while walking: stopped to recover", "warn", 2500);  // v1.5
   if (line.startsWith("STOP obstacle")) showAlert("Stopped: obstacle " + line.split(" ")[2] + " cm ahead", "warn", 2500);
   else if (line.startsWith("STOP timeout")) showAlert("Stopped: link timeout", "warn", 2500);
   else if (line === "OK HOME" || line.startsWith("OK CENTER") || line === "BTN A: HOME") clearAlert();
@@ -415,7 +417,7 @@ function trackRoutine(line) {
   const w = line.split(" ")[1];
   if (line.startsWith("OK ") && ROUTINES.includes(w)) setRoutine(w);
   else if (line.startsWith("OK ") && ENDS_ROUTINE.includes(w)) setRoutine(null);
-  else if (line.startsWith("STOP") || line.startsWith("FALL") || line.startsWith("BTN")) setRoutine(null);
+  else if (line.startsWith("STOP") || line.startsWith("FALL") || line.startsWith("BTN") || line.startsWith("CATCH")) setRoutine(null);
   else if (line.startsWith("ERR")) setRoutine(activeRoutine);   // just clears a pending highlight
 }
 function setRoutine(name) {
@@ -431,7 +433,7 @@ function trackBehaviours(line) {
   if (line === "OK AVOID ON") setAvoid(true);
   else if (line === "OK AVOID OFF" || line.startsWith("DONE AVOID")) setAvoid(false);
   else if (line.startsWith("OK ") && ENDS_ROUTINE.includes(line.split(" ")[1]) && !line.startsWith("OK AVOID")) setAvoid(false);
-  else if (line.startsWith("STOP") || line.startsWith("FALL") || line.startsWith("BTN")) setAvoid(false);
+  else if (line.startsWith("STOP") || line.startsWith("FALL") || line.startsWith("BTN") || line.startsWith("CATCH")) setAvoid(false);
   if (line.startsWith("DONE SCAN") || (line.startsWith("ERR") && $("scanBtn").classList.contains("pending")))
     $("scanBtn").classList.remove("pending");
   if (line.startsWith("ERR")) $("avoidBtn").classList.remove("pending");
