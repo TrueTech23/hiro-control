@@ -6,6 +6,8 @@
   - Sends PING every 0.5 s so the firmware's 2 s command timeout never trips while connected.
   - Shows live pitch/roll/tilt (TILT ON stream), distance (DIST poll), and FALL / STOP alerts.
   - Routine buttons (Wave, Dance, ...) toggle a looping routine on/off. Needs the matching firmware.
+  - v1.6 (needs firmware 1.6): Supply voltage panel. Live voltage, average/lowest per maneuver,
+    and a CSV download. The recording is kept if the robot loses power.
   - v1.5: shows a warning when the robot stops a walk because it was tipping (CATCH).
   - v1.4 (needs firmware 1.4): Balance toggle (BALANCE ON/OFF, stance leveling).
   - v1.1 (needs firmware 1.1): Avoid toggle (obstacle avoidance mode), Scan button with a
@@ -92,6 +94,22 @@
   .leds .sw { width: 12px; height: 12px; border-radius: 50%; display: inline-block; }
   label.tog { display: flex; align-items: center; gap: 6px; color: var(--dim); font-size: 13px; }
 
+  /* supply voltage (v1.6) */
+  .voltBar { display: flex; align-items: center; gap: 8px; }
+  .voltBar .t { flex: 1; color: var(--dim); font-size: 13px; }
+  #voltBody { display: none; gap: 10px; margin-top: 10px; }
+  #voltBody.show { display: grid; }
+  .voltNums { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  #voltChart { width: 100%; height: auto; display: block; touch-action: pan-y; }
+  #voltChart line { stroke: var(--line); stroke-width: 1; }
+  #voltChart text { fill: var(--dim); font-size: 10px; }
+  #voltChart polyline { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; }
+  #voltTip { color: var(--dim); font-size: 12px; min-height: 17px; }
+  #voltTable { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+  #voltTable th, #voltTable td { text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+  #voltTable th { color: var(--dim); font-weight: 400; }
+  #voltTable th:first-child, #voltTable td:first-child { text-align: left; }
+
   /* log + raw */
   details summary { color: var(--dim); cursor: pointer; }
   #log { height: 160px; overflow-y: auto; font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace;
@@ -167,6 +185,27 @@
       <div class="stat"><div class="k">Roll</div><div class="v" id="roll">--</div></div>
       <div class="stat"><div class="k">Tilt</div><div class="v" id="tilt">--</div></div>
       <div class="stat"><div class="k">Distance</div><div class="v" id="dist">--</div></div>
+    </div>
+  </section>
+
+  <section class="panel" id="voltPanel">
+    <div class="voltBar">
+      <span class="t" id="voltState">Voltage monitor off</span>
+      <button id="voltBtn">Voltage</button>
+    </div>
+    <div id="voltBody">
+      <div class="voltNums">
+        <div class="stat"><div class="k">Now</div><div class="v" id="voltNow">--</div></div>
+        <div class="stat"><div class="k">Lowest</div><div class="v" id="voltMin">--</div></div>
+        <div class="stat"><div class="k">Biggest dip</div><div class="v" id="voltDip">--</div></div>
+      </div>
+      <svg id="voltChart" viewBox="0 0 320 130" aria-label="lowest supply voltage, last 30 seconds"></svg>
+      <div id="voltTip"></div>
+      <table id="voltTable"></table>
+      <div class="behav">
+        <button id="voltReset">Clear</button>
+        <button id="voltCsv">Save CSV</button>
+      </div>
     </div>
   </section>
 
@@ -312,7 +351,7 @@ function send(cmd) {
   const data = enc.encode(cmd + "\n");
   sendChain = sendChain
     .then(() => rx.writeValueWithoutResponse(data))
-    .then(() => { if (cmd !== "PING" && cmd !== "DIST") log(">> " + cmd); })
+    .then(() => { if (cmd !== "PING" && cmd !== "DIST" && cmd !== "VOLT REPORT") log(">> " + cmd); })
     .catch(e => log("send failed: " + e.message, "err"));
   return sendChain;
 }
@@ -361,6 +400,7 @@ function onDisconnected() {
   releaseHold(false);
   setRoutine(null);
   setAvoid(false);
+  if (voltOn) setVolt(false, "Link lost at " + new Date().toLocaleTimeString() + ". Recording kept.");
   $("scanBtn").classList.remove("pending");
   rx = tx = null;
   rxBuf = "";
@@ -388,6 +428,9 @@ function handleLine(line) {
     if (![p, r, t].some(isNaN)) showTilt(p, r, t);
     return;
   }
+  if (line.startsWith("V ")) { voltSample(line); return; }         // v1.6 voltage stream
+  if (line.startsWith("VR ")) { voltRow(line); return; }           // v1.6 report row
+  if (line.startsWith("OK VOLT REPORT")) return;                   // polled: keep out of the log
   if (line.startsWith("DIST=")) {
     const v = line.slice(5);
     $("dist").textContent = v === "none" ? "--" : Math.round(parseFloat(v)) + " cm";
@@ -395,6 +438,7 @@ function handleLine(line) {
   }
   trackRoutine(line);
   trackBehaviours(line);
+  trackVolt(line);
   if (line.startsWith("SCAN ")) { drawScan(line); log("<< " + line, "in"); return; }
   if (line.startsWith("AVOID obstacle")) showAlert("Avoid: obstacle " + line.split(" ")[2] + " cm, looking around", "warn", 2000);
   if (line.startsWith("FALL")) {
@@ -591,6 +635,114 @@ $("rawForm").addEventListener("submit", ev => {
 });
 
 $("connect").addEventListener("click", () => (rx ? disconnect() : connect()));
+
+// ---------------------------------------------------------------- supply voltage (v1.6)
+// "V 4702 4511 WALK_F" every 200 ms: average mV, lowest mV, maneuver. The chart shows the lowest.
+// "VR WALK_F n=812 avg=4702 min=4511": the robot's own totals per maneuver.
+const VOLT_WINDOW_MS = 30000, VOLT_MAX_ROWS = 18000;    // 18000 rows = 1 hour
+let voltOn = false, voltLog = [], voltRows = {}, voltTimer = null;
+const volts = mv => (mv / 1000).toFixed(2);
+
+function setVolt(on, label) {
+  voltOn = on;
+  $("voltBtn").classList.remove("pending");
+  $("voltBtn").classList.toggle("held", on);
+  $("voltState").textContent = label;
+  clearInterval(voltTimer);
+  voltTimer = on ? setInterval(() => send("VOLT REPORT"), 3000) : null;
+  if (on) $("voltBody").classList.add("show");
+}
+function clearVolt() { voltLog = []; voltRows = {}; drawVolt(); drawVoltTable(); }
+function trackVolt(line) {
+  if (line === "OK VOLT ON") setVolt(true, "Voltage: live");
+  else if (line === "OK VOLT OFF") { send("VOLT REPORT"); setVolt(false, "Voltage: paused"); }
+  else if (line === "OK VOLT RESET") clearVolt();
+  else if (line.startsWith("ERR")) $("voltBtn").classList.remove("pending");
+}
+function voltSample(line) {
+  const f = line.split(/\s+/);
+  const s = { t: Date.now(), avg: Number(f[1]), min: Number(f[2]), man: (f[3] || "").replace(/_/g, " ") };
+  if (isNaN(s.avg) || isNaN(s.min)) return;
+  voltLog.push(s);
+  if (voltLog.length > VOLT_MAX_ROWS) voltLog.shift();
+  drawVolt();
+}
+function voltRow(line) {
+  const m = /^VR (\S+) n=(\d+) avg=(\d+) min=(\d+)/.exec(line);
+  if (!m) return;
+  voltRows[m[1].replace(/_/g, " ")] = { avg: +m[3], min: +m[4] };
+  drawVoltTable();
+}
+// Dips are measured from the voltage at rest: legs limp if we saw that, else the best average.
+function voltRest() {
+  if (voltRows["LIMP"]) return voltRows["LIMP"].avg;
+  return Math.max(0, ...Object.values(voltRows).map(r => r.avg));
+}
+function drawVolt() {
+  const last = voltLog[voltLog.length - 1];
+  if (!last) {
+    ["voltNow", "voltMin", "voltDip"].forEach(id => ($(id).textContent = "--"));
+    $("voltChart").innerHTML = ""; $("voltTip").textContent = "";
+    return;
+  }
+  let low = Infinity;
+  for (const s of voltLog) low = Math.min(low, s.min);
+  $("voltNow").textContent = volts(last.avg) + " V";
+  $("voltMin").textContent = volts(low) + " V";
+  $("voltDip").textContent = voltRest() ? volts(Math.max(0, voltRest() - low)) + " V" : "--";
+
+  const x0 = 30, x1 = 316, y0 = 108, y1 = 20;
+  const pts = voltLog.filter(s => last.t - s.t <= VOLT_WINDOW_MS);
+  const lo = Math.floor(Math.min(...pts.map(s => s.min)) / 250 - 0.2) * 250;
+  const hi = Math.max(lo + 500, Math.ceil(Math.max(...pts.map(s => s.min)) / 250 + 0.2) * 250);
+  const step = hi - lo > 1500 ? 1000 : hi - lo > 750 ? 500 : 250;
+  const X = t => x1 - (last.t - t) / VOLT_WINDOW_MS * (x1 - x0);
+  const Y = mv => y0 - (mv - lo) / (hi - lo) * (y0 - y1);
+  let g = `<text x="0" y="9">Lowest volts, last 30 s</text>`;
+  for (let v = Math.ceil(lo / step) * step; v <= hi; v += step)
+    g += `<line x1="${x0}" x2="${x1}" y1="${Y(v)}" y2="${Y(v)}"></line>` +
+         `<text x="${x0 - 5}" y="${Y(v) + 3}" text-anchor="end">${volts(v)}</text>`;
+  g += `<text x="${x0}" y="124">-30 s</text><text x="${x1}" y="124" text-anchor="end">now</text>` +
+       `<polyline points="${pts.map(s => X(s.t).toFixed(1) + "," + Y(s.min).toFixed(1)).join(" ")}"></polyline>`;
+  $("voltChart").innerHTML = g;
+}
+function drawVoltTable() {
+  const rest = voltRest();
+  const rows = Object.entries(voltRows).sort((a, b) => a[1].min - b[1].min);
+  const cells = list => list.map(c => { const td = document.createElement("td"); td.textContent = c; return td; });
+  $("voltTable").innerHTML = rows.length ? "<tr><th>Maneuver</th><th>Average V</th><th>Lowest V</th><th>Dip V</th></tr>" : "";
+  rows.forEach(([k, r]) => {
+    const tr = document.createElement("tr");
+    tr.append(...cells([k, volts(r.avg), volts(r.min), volts(Math.max(0, rest - r.min))]));
+    $("voltTable").append(tr);
+  });
+}
+$("voltChart").addEventListener("pointermove", ev => {   // touch or hover to read one moment
+  const last = voltLog[voltLog.length - 1];
+  if (!last) return;
+  const box = $("voltChart").getBoundingClientRect();
+  const t = last.t - (316 - (ev.clientX - box.left) / box.width * 320) / 286 * VOLT_WINDOW_MS;
+  let best = last;
+  for (const s of voltLog) if (Math.abs(s.t - t) < Math.abs(best.t - t)) best = s;
+  $("voltTip").textContent = `${((best.t - last.t) / 1000).toFixed(1)} s: ${volts(best.min)} V lowest, ` +
+    `${volts(best.avg)} V average, ${best.man}`;
+});
+$("voltBtn").addEventListener("click", () => {
+  if (!rx) return;
+  $("voltBtn").classList.add("pending");
+  send(voltOn ? "VOLT OFF" : "VOLT ON");
+});
+$("voltReset").addEventListener("click", () => (rx ? send("VOLT RESET") : clearVolt()));
+$("voltCsv").addEventListener("click", () => {
+  if (!voltLog.length) return;
+  const csv = ["time,maneuver,avg_mV,lowest_mV"].concat(voltLog.map(s =>
+    [new Date(s.t).toISOString(), s.man, s.avg, s.min].join(","))).join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  a.download = "hiro-voltage.csv";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
 
 // ---------------------------------------------------------------- camera (Pi Zero MJPEG)
 // The stream is http:// on the robot's WiFi and this page is https://, so a plain <img> is
